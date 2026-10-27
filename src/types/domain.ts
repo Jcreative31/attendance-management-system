@@ -58,14 +58,36 @@ export interface Session {
   created_at: string;
 }
 
+/** Where a participant record came from. */
+export type ParticipantSource = "google_form" | "manual";
+
 export interface Participant {
   id: string;
   participant_code: string;
   full_name: string;
   /** Masked unless the user has participants:reveal (masking done server-side). */
   email: string;
+  /** Masked unless revealable — normalized PH mobile (09XXXXXXXXX). */
   phone: string;
+  first_name: string;
+  middle_name: string | null;
+  last_name: string;
+  /** Masked unless revealable — ISO date (YYYY-MM-DD). */
+  birthday: string;
+  gender: string;
+  region: string;
+  province: string;
+  municipality: string;
+  representation: string;
+  /** Masked unless revealable. */
+  facebook_url: string;
   organization: string | null;
+  position: string | null;
+  affiliations: string | null;
+  /** Unrecognized import columns, keyed by original header. */
+  extra: Record<string, string> | null;
+  source: ParticipantSource;
+  source_timestamp: string | null;
   /** Program ids the participant is enrolled in. */
   program_ids: string[];
   created_at: string;
@@ -157,12 +179,4 @@ export interface AppSettings {
   qr_grace_seconds: number;
   late_rule: "cut_off" | "always_accept";
   certificate_template: string;
-}
-
-export interface JobStatus {
-  id: string;
-  status: "pending" | "running" | "completed" | "failed";
-  total: number;
-  processed: number;
-  errors: Array<{ row: number; message: string }>;
 }

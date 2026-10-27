@@ -3,7 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { Paginated } from "@/types/api";
-import type { AttendanceRecord, JobStatus as Job, Participant, ParticipantDetail } from "@/types/domain";
+import type { AttendanceRecord, Participant, ParticipantDetail } from "@/types/domain";
 import { ParticipantsPage } from "../pages/ParticipantsPage";
 import { ParticipantDetailPage } from "../pages/ParticipantDetailPage";
 
@@ -19,10 +19,9 @@ const mocks = vi.hoisted(() => ({
   getParticipant: vi.fn(),
   createParticipant: vi.fn(),
   updateParticipant: vi.fn(),
-  importParticipants: vi.fn(),
-  getImportJob: vi.fn(),
   listPrograms: vi.fn(),
   listParticipantAttendance: vi.fn(),
+  httpGet: vi.fn(),
   can: vi.fn((permission: string): boolean => permission.length > 0),
 }));
 
@@ -31,11 +30,15 @@ vi.mock("@/modules/participants/api", () => ({
   getParticipant: mocks.getParticipant,
   createParticipant: mocks.createParticipant,
   updateParticipant: mocks.updateParticipant,
-  importParticipants: mocks.importParticipants,
-  getImportJob: mocks.getImportJob,
   listPrograms: mocks.listPrograms,
   listParticipantAttendance: mocks.listParticipantAttendance,
 }));
+
+// The reveal hook calls http directly; keep the rest of the client real.
+vi.mock("@/lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api")>();
+  return { ...actual, http: { ...actual.http, get: mocks.httpGet } };
+});
 
 vi.mock("@/hooks/usePermission", () => ({
   usePermission: () => ({ can: mocks.can, permissions: [] as string[] }),
@@ -52,7 +55,22 @@ function makeParticipant(over: Partial<Participant> = {}): Participant {
     full_name: "Ayaan Rahman",
     email: "ay***@x.com", // masked server-side for non-reveal viewers
     phone: "****1234",
+    first_name: "Ayaan",
+    middle_name: null,
+    last_name: "Rahman",
+    birthday: "1998-**-**",
+    gender: "Female",
+    region: "Region 12 - SOCCSKSARGEN",
+    province: "South Cotabato",
+    municipality: "Koronadal City",
+    representation: "Young Professional",
+    facebook_url: "https://www.facebook.com/••••••",
     organization: "MYC",
+    position: null,
+    affiliations: null,
+    extra: null,
+    source: "google_form",
+    source_timestamp: null,
     program_ids: ["prog_lead"],
     created_at: "2026-01-02T00:00:00.000Z",
     ...over,
@@ -76,10 +94,6 @@ function makeDetail(over: Partial<ParticipantDetail> = {}): ParticipantDetail {
     ],
     ...over,
   };
-}
-
-function makeJob(over: Partial<Job> = {}): Job {
-  return { id: "job_1", status: "completed", total: 3, processed: 3, errors: [], ...over };
 }
 
 function renderList() {
@@ -120,8 +134,7 @@ describe("ParticipantsPage", () => {
           id: "p_2",
           participant_code: "P-0002",
           full_name: "Bianca Cruz",
-          email: "bi***@x.com",
-          phone: "****5678",
+          representation: "Student",
         }),
       ])
     );
@@ -131,7 +144,12 @@ describe("ParticipantsPage", () => {
     expect(await screen.findByText("Ayaan Rahman")).toBeInTheDocument();
     expect(screen.getByText("Bianca Cruz")).toBeInTheDocument();
     expect(screen.getByText("P-0001")).toBeInTheDocument();
-    expect(screen.getByText("ay***@x.com")).toBeInTheDocument();
+    // Intake columns — contact details stay masked and out of the list.
+    for (const header of ["Code", "Full name", "Representation", "Province", "Municipality", "Organization", "Status"]) {
+      expect(screen.getByRole("columnheader", { name: header })).toBeInTheDocument();
+    }
+    expect(screen.getAllByText("Enrolled")).toHaveLength(2); // both rows are enrolled
+    expect(screen.queryByText("ay***@x.com")).not.toBeInTheDocument();
     expect(mocks.listParticipants).toHaveBeenCalledWith(expect.objectContaining({ page: 1 }));
   });
 
@@ -156,6 +174,41 @@ describe("ParticipantsPage", () => {
     await waitFor(() =>
       expect(mocks.listParticipants).toHaveBeenCalledWith(expect.objectContaining({ programId: "prog_lead" }))
     );
+  });
+
+  it("filters by province server-side and resets the municipality filter", async () => {
+    const user = userEvent.setup();
+    mocks.listParticipants.mockResolvedValue(page([] as Participant[]));
+
+    renderList();
+    await screen.findByText("No participants found.");
+
+    await user.click(screen.getByRole("combobox", { name: "Filter by province" }));
+    await user.click(await screen.findByRole("option", { name: "South Cotabato" }));
+
+    await waitFor(() =>
+      expect(mocks.listParticipants).toHaveBeenCalledWith(expect.objectContaining({ province: "South Cotabato" }))
+    );
+    // Municipality options now come from the chosen province.
+    await user.click(screen.getByRole("combobox", { name: "Filter by municipality" }));
+    expect(await screen.findByRole("option", { name: "Koronadal City" })).toBeInTheDocument();
+  });
+
+  it("links to the import wizard for users with participants:import", async () => {
+    const user = userEvent.setup();
+    mocks.listParticipants.mockResolvedValue(page([] as Participant[]));
+
+    render(
+      <MemoryRouter initialEntries={["/participants"]}>
+        <Routes>
+          <Route path="/participants" element={<ParticipantsPage />} />
+          <Route path="/participants/import" element={<p>Import wizard</p>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await user.click(await screen.findByRole("button", { name: "Import form" }));
+    expect(await screen.findByText("Import wizard")).toBeInTheDocument();
   });
 
   it("validates the create form on empty submit", async () => {
@@ -216,52 +269,8 @@ describe("ParticipantsPage", () => {
     renderList();
 
     expect(await screen.findByText("No participants found.")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Import CSV" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Import form" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Add participant" })).not.toBeInTheDocument();
-  });
-});
-
-describe("ImportDialog", () => {
-  async function openImport(user: ReturnType<typeof userEvent.setup>) {
-    renderList();
-    await user.click(await screen.findByRole("button", { name: "Import CSV" }));
-    await screen.findByRole("dialog");
-    await user.click(screen.getByRole("combobox", { name: "Enroll into program" }));
-    await user.click(await screen.findByRole("option", { name: "Leadership Training 2026" }));
-  }
-
-  it("submits parsed CSV and renders per-row errors from the completed job", async () => {
-    const user = userEvent.setup();
-    mocks.listParticipants.mockResolvedValue(page([] as Participant[]));
-    mocks.importParticipants.mockResolvedValue({ job_id: "job_1" });
-    mocks.getImportJob.mockResolvedValue(
-      makeJob({ total: 3, processed: 3, errors: [{ row: 2, message: "Missing full_name or email" }] })
-    );
-
-    await openImport(user);
-
-    await user.type(
-      screen.getByLabelText("CSV data"),
-      "full_name,email\nAyaan,a@x.com\nBianca,"
-    );
-    await user.click(screen.getByRole("button", { name: "Import" }));
-
-    await waitFor(() =>
-      expect(mocks.importParticipants).toHaveBeenCalledWith({
-        program_id: "prog_lead",
-        rows: [
-          { full_name: "Ayaan", email: "a@x.com" },
-          { full_name: "Bianca", email: "" },
-        ],
-      })
-    );
-
-    // The completed job surfaces row-level errors (first poll lands ~500ms in).
-    expect(
-      await screen.findByText(/could not be imported/i, {}, { timeout: 3000 })
-    ).toBeInTheDocument();
-    expect(screen.getByText("Row 2")).toBeInTheDocument();
-    expect(screen.getByText("Missing full_name or email")).toBeInTheDocument();
   });
 });
 
@@ -274,8 +283,41 @@ describe("ParticipantDetailPage", () => {
     expect(await screen.findByRole("heading", { name: "Ayaan Rahman" })).toBeInTheDocument();
     expect(screen.getByText("ay***@x.com")).toBeInTheDocument();
     expect(screen.getByText("****1234")).toBeInTheDocument();
+    expect(screen.getByText("1998-**-**")).toBeInTheDocument(); // birthday masked
+    expect(screen.getByText("https://www.facebook.com/••••••")).toBeInTheDocument(); // link masked
     // Reveal is available because the mocked permission allows participants:reveal.
     expect(screen.getByRole("button", { name: /reveal/i })).toBeInTheDocument();
+  });
+
+  it("reveals every private field with one audited call", async () => {
+    const user = userEvent.setup();
+    mocks.getParticipant.mockResolvedValue(makeDetail());
+    mocks.httpGet.mockResolvedValue({
+      email: "ayaan@example.com",
+      phone: "09171234567",
+      birthday: "1998-03-04",
+      facebook_url: "https://www.facebook.com/ayaan",
+    });
+
+    renderDetail();
+    await user.click(await screen.findByRole("button", { name: /reveal/i }));
+
+    expect(await screen.findByText("ayaan@example.com")).toBeInTheDocument();
+    expect(screen.getByText("09171234567")).toBeInTheDocument();
+    expect(screen.getByText("1998-03-04")).toBeInTheDocument();
+    await waitFor(() => expect(mocks.httpGet).toHaveBeenCalledWith("/participants/p_1/reveal"));
+  });
+
+  it("shows the non-sensitive intake profile and import source", async () => {
+    mocks.getParticipant.mockResolvedValue(makeDetail());
+
+    renderDetail();
+
+    expect(await screen.findByRole("heading", { name: "Profile" })).toBeInTheDocument();
+    expect(screen.getByText("South Cotabato")).toBeInTheDocument();
+    expect(screen.getByText("Koronadal City")).toBeInTheDocument();
+    expect(screen.getByText("Young Professional")).toBeInTheDocument();
+    expect(screen.getByText(/Application form/)).toBeInTheDocument();
   });
 
   it("hides the reveal control without participants:reveal", async () => {

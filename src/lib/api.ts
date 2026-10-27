@@ -28,16 +28,42 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * FormData → plain object for the in-browser mock (a real API parses
+ * multipart itself). Values that look like JSON — the import column
+ * mapping — are parsed back into objects.
+ */
+function formDataToObject(form: FormData): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of form.entries()) {
+    if (typeof value === "string" && /^[[{]/.test(value.trim())) {
+      try {
+        out[key] = JSON.parse(value);
+        continue;
+      } catch {
+        // not JSON after all — keep the raw string
+      }
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
-  const jsonBody = init.body ? JSON.parse(init.body as string) : undefined;
+  const isMultipart = typeof FormData !== "undefined" && init.body instanceof FormData;
+  const parsedBody = isMultipart
+    ? formDataToObject(init.body as FormData)
+    : init.body
+      ? JSON.parse(init.body as string)
+      : undefined;
 
   if (mockEnabled) {
     const { mockFetch } = await loadMock();
     const res = await mockFetch(
       method,
       path,
-      jsonBody,
+      parsedBody,
       {},
       authStore.getState().user?.name ?? "public",
       authStore.can
@@ -53,7 +79,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     credentials: "include",
     headers: {
-      "Content-Type": "application/json",
+      // Multipart bodies must keep the browser-generated Content-Type boundary.
+      ...(isMultipart ? {} : { "Content-Type": "application/json" }),
       ...(method !== "GET" ? { "X-CSRF-Token": csrf() } : {}),
       ...init.headers,
     },
@@ -70,6 +97,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 export const http = {
   get: <T>(path: string) => api<T>(path),
   post: <T>(path: string, body: unknown) => api<T>(path, { method: "POST", body: JSON.stringify(body) }),
+  /** Multipart upload (file + fields); the browser sets the boundary. */
+  postForm: <T>(path: string, form: FormData) => api<T>(path, { method: "POST", body: form }),
   put: <T>(path: string, body: unknown) => api<T>(path, { method: "PUT", body: JSON.stringify(body) }),
   del: <T>(path: string) => api<T>(path, { method: "DELETE" }),
 };

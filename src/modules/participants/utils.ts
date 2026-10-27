@@ -1,5 +1,4 @@
 import { format, isValid, parseISO } from "date-fns";
-import type { ImportRow } from "./types";
 
 /** "15 Jan 2026" — falls back to the raw value when the date cannot be parsed. */
 export function formatDate(iso: string): string {
@@ -19,69 +18,60 @@ export function errorMessage(e: unknown): string {
 
 // ---------------------------------------------------------------- CSV parsing
 
-/** Splits a single CSV line, honouring quoted fields and doubled quotes. */
-function splitCsvLine(line: string): string[] {
-  const out: string[] = [];
-  let cur = "";
+/** Parsed spreadsheet cells: header names + raw data rows (UTF-8, BOM-stripped). */
+export interface CsvTable {
+  headers: string[];
+  rows: string[][];
+}
+
+/**
+ * State-machine CSV parser: honours quoted fields (including commas,
+ * doubled quotes and newlines inside quotes), strips a UTF-8 BOM and
+ * normalizes CRLF. Empty trailing lines are dropped.
+ */
+export function parseCsvTable(text: string): CsvTable {
+  const clean = text.replace(/^\uFEFF/, "");
+  const table: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
   let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+
+  const endCell = () => {
+    row.push(cell.trim());
+    cell = "";
+  };
+  const endRow = () => {
+    endCell();
+    if (row.some((c) => c !== "")) table.push(row);
+    row = [];
+  };
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
     if (inQuotes) {
       if (ch === '"') {
-        if (line[i + 1] === '"') {
-          cur += '"';
+        if (clean[i + 1] === '"') {
+          cell += '"';
           i++;
         } else {
           inQuotes = false;
         }
       } else {
-        cur += ch;
+        cell += ch;
       }
     } else if (ch === '"') {
       inQuotes = true;
     } else if (ch === ",") {
-      out.push(cur);
-      cur = "";
-    } else {
-      cur += ch;
+      endCell();
+    } else if (ch === "\n") {
+      endRow();
+    } else if (ch !== "\r") {
+      cell += ch;
     }
   }
-  out.push(cur);
-  return out.map((s) => s.trim());
+  endRow();
+
+  const [headers = [], ...rows] = table;
+  return { headers, rows };
 }
 
-/**
- * Parses pasted/uploaded CSV into rows keyed by the expected header
- * (full_name,email,phone,organization). Returns [] when there is no data line.
- */
-export function parseCsv(text: string): ImportRow[] {
-  const lines = text
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .filter((l) => l.trim() !== "");
-  if (lines.length < 2) return [];
-
-  const header = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
-  const idx = (name: string) => header.indexOf(name);
-
-  const nameIdx = idx("full_name");
-  const emailIdx = idx("email");
-  const phoneIdx = idx("phone");
-  const orgIdx = idx("organization");
-
-  return lines.slice(1).map((line) => {
-    const cells = splitCsvLine(line);
-    const row: ImportRow = {
-      full_name: nameIdx >= 0 ? (cells[nameIdx] ?? "") : "",
-      email: emailIdx >= 0 ? (cells[emailIdx] ?? "") : "",
-    };
-    if (phoneIdx >= 0 && cells[phoneIdx]) row.phone = cells[phoneIdx];
-    if (orgIdx >= 0 && cells[orgIdx]) row.organization = cells[orgIdx];
-    return row;
-  });
-}
-
-/** Count of rows that carry the two required fields (server still validates). */
-export function countValidRows(rows: ImportRow[]): number {
-  return rows.filter((r) => r.full_name && r.email).length;
-}
