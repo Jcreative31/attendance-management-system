@@ -14,6 +14,15 @@ import type {
   Session,
   User,
 } from "@/types/domain";
+import { MUNICIPALITIES_BY_PROVINCE, PROVINCES } from "@/modules/participants/constants";
+import type {
+  ColumnMapping,
+  DuplicateStrategy,
+  ImportRowStatus,
+  IntakeRow,
+  RowFieldError,
+} from "@/modules/participants/types";
+import type { IntakeField } from "@/modules/participants/constants";
 
 /** mulberry32 — tiny deterministic PRNG so the seed is stable across reloads. */
 export function prng(seed: number): () => number {
@@ -41,6 +50,9 @@ const ORGS = [
   "DepEd Region IV-A", "City College", "Young Leaders Network", "PWD Federation",
   "Rural Health Unit", "Youth Council", "State University", "NGO Alliance", null, null,
 ];
+const GENDERS = ["Male", "Female"];
+const REPRESENTATIONS = ["Student", "Young Professional", "Out-of-School Youth", "Educator", "Government Employee"];
+const POSITIONS = ["Project Officer", "Coordinator", "Staff", "Supervisor"];
 
 const SECRET = "mock-dev-secret";
 
@@ -54,6 +66,78 @@ function daysFrom(base: Date, days: number, hour = 9, minute = 0): Date {
   return d;
 }
 
+/** A participant row as the mock "database" stores it (pre-masking). */
+export interface MockParticipant {
+  id: string;
+  participant_code: string;
+  full_name: string;
+  email: string;
+  phone: string;
+  first_name: string;
+  middle_name: string | null;
+  last_name: string;
+  /** ISO date YYYY-MM-DD. */
+  birthday: string;
+  gender: string;
+  region: string;
+  province: string;
+  municipality: string;
+  representation: string;
+  facebook_url: string;
+  organization: string | null;
+  position: string | null;
+  affiliations: string | null;
+  extra: Record<string, string> | null;
+  source: "google_form" | "manual";
+  source_timestamp: string | null;
+  created_at: string;
+}
+
+/** A staged spreadsheet row inside an import batch (RA 10173: raw_row is purged on close). */
+export interface MockImportRow {
+  /** Spreadsheet row number (header = 1, first data row = 2). */
+  row_number: number;
+  status: ImportRowStatus;
+  /** Raw mapped cell values — re-validated by the authoritative commit. */
+  values: Record<IntakeField, string>;
+  extra: Record<string, string>;
+  /** Validated row, present unless status is "error". */
+  row: IntakeRow | null;
+  /** Per-field errors (error rows) or the duplicate reason. */
+  errors: RowFieldError[];
+  message: string | null;
+  /** Verbatim row content — purged when the batch closes (retention setting). */
+  raw_row: string | null;
+  /** Original cells, kept so commit can re-validate authoritatively. Purged on close. */
+  cells: string[];
+  /** Participant this row matches by email at staging time, if any. */
+  existing_participant_id: string | null;
+  /** Set once the commit has written (or skipped) this row. */
+  committed: boolean;
+}
+
+/** An uploaded, validated (uncommitted) import batch. */
+export interface MockImportBatch {
+  id: string;
+  program_id: string;
+  file_name: string;
+  uploaded_by: string;
+  status: "staged" | "committing" | "committed" | "cancelled";
+  total_rows: number;
+  committed_rows: number;
+  headers: string[];
+  mapping: ColumnMapping;
+  duplicate_strategy: DuplicateStrategy;
+  rows: MockImportRow[];
+  /** Running totals across commit chunks. */
+  created: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  created_at: string;
+  committed_at: string | null;
+}
+
 export interface MockDb {
   settings: AppSettings;
   secret: string;
@@ -61,20 +145,12 @@ export interface MockDb {
   users: User[];
   programs: Program[];
   sessions: Session[];
-  participants: Array<{
-    id: string;
-    participant_code: string;
-    full_name: string;
-    email: string;
-    phone: string;
-    organization: string | null;
-    created_at: string;
-  }>;
+  participants: MockParticipant[];
+  import_batches: MockImportBatch[];
   enrollments: Array<{ program_id: string; participant_id: string }>;
   attendance: AttendanceRecord[];
   certificates: Certificate[];
   audit: AuditEvent[];
-  jobs: Map<string, { total: number; processed: number; status: string; errors: Array<{ row: number; message: string }> }>;
   /** Dev-only "who is scanning" — stands in for the real participant login. */
   identifiedParticipantId: string | null;
   csrfToken: string;
@@ -178,28 +254,47 @@ function buildSeed(): MockDb {
 
   // 700 participants for program A; 40 (reusing 20 from A + 20 new) for program B.
   const participants: MockDb["participants"] = [];
-  for (let i = 1; i <= 700; i++) {
-    const name = `${FIRST[Math.floor(rand() * FIRST.length)]} ${LAST[Math.floor(rand() * LAST.length)]}`;
+  function addParticipant(index: number, daysAgo: number) {
+    const first = FIRST[Math.floor(rand() * FIRST.length)];
+    const last = LAST[Math.floor(rand() * LAST.length)];
+    const province = PROVINCES[Math.floor(rand() * PROVINCES.length)];
+    const representation = REPRESENTATIONS[Math.floor(rand() * REPRESENTATIONS.length)];
+    const gender = GENDERS[Math.floor(rand() * GENDERS.length)];
+    let organization = ORGS[Math.floor(rand() * ORGS.length)];
+    // The Young Professional branch requires an organization on the form.
+    if (representation === "Young Professional" && !organization) organization = "Youth Council";
+    const birthYear = today.getFullYear() - (15 + Math.floor(rand() * 21)); // 15–35 years old
+    const birthMonth = 1 + Math.floor(rand() * 12);
+    const birthDay = 1 + Math.floor(rand() * 28);
+    const provinces = MUNICIPALITIES_BY_PROVINCE[province] ?? ["Koronadal City"];
     participants.push({
-      id: uid("p"), participant_code: `P-${i.toString().padStart(4, "0")}`,
-      full_name: name,
-      email: `${name.toLowerCase().replace(/\s+/g, ".")}${i}@example.ph`,
+      id: uid("p"),
+      participant_code: `P-${index.toString().padStart(4, "0")}`,
+      full_name: `${first} ${last}`,
+      email: `${first.toLowerCase()}.${last.toLowerCase()}${index}@example.ph`,
       phone: `+63 9${Math.floor(rand() * 9)}${Math.floor(1000000 + rand() * 8999999)}`,
-      organization: ORGS[Math.floor(rand() * ORGS.length)],
-      created_at: iso(daysFrom(today, -30)),
+      first_name: first,
+      middle_name: rand() < 0.3 ? FIRST[Math.floor(rand() * FIRST.length)] : null,
+      last_name: last,
+      birthday: `${birthYear}-${String(birthMonth).padStart(2, "0")}-${String(birthDay).padStart(2, "0")}`,
+      gender,
+      region: "Region 12 - SOCCSKSARGEN",
+      province,
+      municipality: provinces[Math.floor(rand() * provinces.length)],
+      representation,
+      facebook_url: `https://www.facebook.com/${first.toLowerCase()}.${last.toLowerCase()}.${index}`,
+      organization: organization ?? null,
+      position:
+        representation === "Young Professional" ? POSITIONS[Math.floor(rand() * POSITIONS.length)] : null,
+      affiliations: rand() < 0.25 ? "Example Youth Club" : null,
+      extra: null,
+      source: "google_form",
+      source_timestamp: iso(daysFrom(today, -daysAgo)),
+      created_at: iso(daysFrom(today, -daysAgo)),
     });
   }
-  for (let i = 701; i <= 720; i++) {
-    const name = `${FIRST[Math.floor(rand() * FIRST.length)]} ${LAST[Math.floor(rand() * LAST.length)]}`;
-    participants.push({
-      id: uid("p"), participant_code: `P-${i.toString().padStart(4, "0")}`,
-      full_name: name,
-      email: `${name.toLowerCase().replace(/\s+/g, ".")}${i}@example.ph`,
-      phone: `+63 9${Math.floor(rand() * 9)}${Math.floor(1000000 + rand() * 8999999)}`,
-      organization: null,
-      created_at: iso(daysFrom(today, -25)),
-    });
-  }
+  for (let i = 1; i <= 700; i++) addParticipant(i, 30);
+  for (let i = 701; i <= 720; i++) addParticipant(i, 25);
 
   const enrollments: MockDb["enrollments"] = [];
   participants.slice(0, 700).forEach((p) => enrollments.push({ program_id: "prog_lead", participant_id: p.id }));
@@ -262,8 +357,8 @@ function buildSeed(): MockDb {
       default_threshold_percent: 95, qr_rotation_seconds: 30, qr_grace_seconds: 10,
       late_rule: "cut_off", certificate_template: "classic-navy",
     },
-    secret: SECRET, roles, users, programs, sessions, participants, enrollments,
-    attendance, certificates, audit, jobs: new Map(),
+    secret: SECRET, roles, users, programs, sessions, participants, import_batches: [], enrollments,
+    attendance, certificates, audit,
     identifiedParticipantId: null, csrfToken: "mock-csrf",
   };
 }
@@ -285,6 +380,13 @@ export function maskEmail(email: string): string {
 export function maskPhone(phone: string): string {
   const tail = phone.slice(-4);
   return `${"*".repeat(Math.max(phone.length - 4, 1))}${tail}`;
+}
+/** Keeps the year, hides month/day (identity-relevant part of a DOB). */
+export function maskBirthday(birthday: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(birthday) ? `${birthday.slice(0, 4)}-**-**` : "****-**-**";
+}
+export function maskFacebookUrl(url: string): string {
+  return url ? "https://www.facebook.com/••••••" : "";
 }
 
 export { ALL_PERMS };

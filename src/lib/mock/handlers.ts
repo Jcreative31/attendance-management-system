@@ -3,59 +3,92 @@
  * Steps 7-9: server-side pagination/search, scan validation, eligibility,
  * program close, certificate issue/revoke, audit events.
  */
-import type {
-  AttendanceRecord,
-  RoleName,
-  User,
-} from "@/types/domain";
-import type { PageParams, Paginated, ScanResult } from "@/types/api";
-import { db, isEnrolled, maskEmail, maskPhone, nextId } from "./db";
+import type { AttendanceRecord, RoleName, User } from "@/types/domain";
+import type { PageParams, ScanResult } from "@/types/api";
+import { db, isEnrolled, maskBirthday, maskEmail, maskFacebookUrl, maskPhone, nextId } from "./db";
+import type { MockParticipant } from "./db";
+import { audit, matchSearch, paginate, requirePerm, sleep } from "./util";
+import type { MockRequest, MockResponse } from "./util";
+import { handleImport } from "./import";
 import { enrolledParticipants, summarize } from "./eligibility";
 import { issueToken, verifyToken } from "./tokens";
 
-export interface MockRequest {
-  method: string;
-  path: string; // e.g. /participants?programId=x&page=1
-  body: Record<string, unknown> | undefined;
-  headers: Record<string, string>;
-  actor: string; // user name from the auth store; "public" for unauthenticated
-  can: (permission: string) => boolean;
-}
-
-export interface MockResponse {
-  status: number;
-  body: unknown;
-}
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-function audit(actor: string, action: string, resource: string, resourceId: string | null, detail: string | null = null) {
-  db.audit.unshift({ id: nextId("ev"), actor, action, resource, resource_id: resourceId, at: new Date().toISOString(), detail });
-}
-
-function paginate<T>(rows: T[], params: PageParams): Paginated<T> {
-  const page = Math.max(1, params.page ?? 1);
-  const pageSize = Math.min(200, Math.max(1, params.page_size ?? 20));
-  return { items: rows.slice((page - 1) * pageSize, (page - 1) * pageSize + pageSize), page, page_size: pageSize, total: rows.length };
-}
-
-function matchSearch(haystack: string, search?: string): boolean {
-  if (!search) return true;
-  return haystack.toLowerCase().includes(search.toLowerCase());
-}
-
-function requirePerm(req: MockRequest, permission: string): MockResponse | null {
-  if (!req.can(permission)) return { status: 403, body: { code: "forbidden", message: `Missing permission: ${permission}` } };
-  return null;
-}
+export type { MockRequest, MockResponse } from "./util";
 
 function body<T extends Record<string, unknown>>(): T {
   return {} as T;
 }
 
-function maskParticipant(p: { email: string; phone: string }, req: MockRequest) {
-  if (req.can("participants:reveal")) return { email: p.email, phone: p.phone };
-  return { email: maskEmail(p.email), phone: maskPhone(p.phone) };
+/** Sensitive fields are masked unless the viewer may reveal them. */
+function maskParticipant(
+  p: Pick<MockParticipant, "email" | "phone" | "birthday" | "facebook_url">,
+  req: MockRequest
+) {
+  if (req.can("participants:reveal")) {
+    return { email: p.email, phone: p.phone, birthday: p.birthday, facebook_url: p.facebook_url };
+  }
+  return {
+    email: maskEmail(p.email),
+    phone: maskPhone(p.phone),
+    birthday: maskBirthday(p.birthday),
+    facebook_url: maskFacebookUrl(p.facebook_url),
+  };
+}
+
+/** Full API shape of a participant: masked PII + intake profile fields. */
+function presentParticipant(p: MockParticipant, req: MockRequest) {
+  return {
+    id: p.id,
+    participant_code: p.participant_code,
+    full_name: p.full_name,
+    ...maskParticipant(p, req),
+    first_name: p.first_name,
+    middle_name: p.middle_name,
+    last_name: p.last_name,
+    gender: p.gender,
+    region: p.region,
+    province: p.province,
+    municipality: p.municipality,
+    representation: p.representation,
+    organization: p.organization,
+    position: p.position,
+    affiliations: p.affiliations,
+    extra: p.extra,
+    source: p.source,
+    source_timestamp: p.source_timestamp,
+    program_ids: db.enrollments.filter((e) => e.participant_id === p.id).map((e) => e.program_id),
+    created_at: p.created_at,
+  };
+}
+
+/** Builds a stored participant from a manual create (minimal form input). */
+function manualParticipant(input: Record<string, unknown> | undefined): MockParticipant {
+  const fullName = String(input?.full_name ?? "").trim();
+  const [first = "", ...rest] = fullName.split(/\s+/);
+  return {
+    id: nextId("p"),
+    participant_code: String(input?.participant_code ?? `P-${nextId("x")}`),
+    full_name: fullName,
+    email: String(input?.email ?? ""),
+    phone: String(input?.phone ?? ""),
+    first_name: first,
+    middle_name: null,
+    last_name: rest.join(" "),
+    birthday: "",
+    gender: "",
+    region: "",
+    province: "",
+    municipality: "",
+    representation: "",
+    facebook_url: "",
+    organization: (input?.organization as string) ?? null,
+    position: null,
+    affiliations: null,
+    extra: null,
+    source: "manual",
+    source_timestamp: null,
+    created_at: new Date().toISOString(),
+  };
 }
 
 function recalcProgramCounters(programId: string) {
@@ -113,6 +146,12 @@ export async function handle(req: MockRequest): Promise<MockResponse> {
   const param = (key: string) => q.get(key) ?? undefined;
   const pageParams: PageParams = { page: Number(param("page") ?? 1) || 1, page_size: Number(param("page_size") ?? 20) || 20, search: param("search") };
   const seg = rawPath.split("/").filter(Boolean);
+
+  // ---- import pipeline (docs/import-api.md)
+  if (seg[0] === "imports" || (seg[0] === "programs" && seg[2] === "imports")) {
+    const res = await handleImport(req, seg, method, param, pageParams);
+    if (res) return res;
+  }
 
   // ---- auth
   if (method === "POST" && rawPath === "/auth/login") {
@@ -382,17 +421,17 @@ export async function handle(req: MockRequest): Promise<MockResponse> {
       if (denied) return denied;
       const programId = param("programId");
       const org = param("organization");
+      const province = param("province");
+      const municipality = param("municipality");
+      const representation = param("representation");
       const ids = programId ? new Set(db.enrollments.filter((e) => e.program_id === programId).map((e) => e.participant_id)) : null;
       let rows = db.participants
         .filter((p) => !ids || ids.has(p.id))
         .filter((p) => matchSearch(`${p.full_name} ${p.participant_code} ${p.email}`, pageParams.search))
+        .filter((p) => (!province || p.province === province) && (!municipality || p.municipality === municipality))
+        .filter((p) => !representation || p.representation === representation)
         .filter((p) => !org || p.organization === org);
-      const masked = rows.map((p) => ({
-        id: p.id, participant_code: p.participant_code, full_name: p.full_name,
-        ...maskParticipant(p, req), organization: p.organization,
-        program_ids: db.enrollments.filter((e) => e.participant_id === p.id).map((e) => e.program_id),
-        created_at: p.created_at,
-      }));
+      const masked = rows.map((p) => presentParticipant(p, req));
       if (pageParams.search || programId || org) audit(req.actor, "participants.list", "participant", null, `search="${pageParams.search ?? ""}"`);
       return { status: 200, body: paginate(masked, pageParams) };
     }
@@ -402,7 +441,7 @@ export async function handle(req: MockRequest): Promise<MockResponse> {
       const p = db.participants.find((x) => x.id === seg[1]);
       if (!p) return { status: 404, body: { code: "not_found", message: "Participant not found" } };
       audit(req.actor, "participants.reveal", "participant", p.id, p.participant_code); // reveal is audited
-      return { status: 200, body: { email: p.email, phone: p.phone } };
+      return { status: 200, body: { email: p.email, phone: p.phone, birthday: p.birthday, facebook_url: p.facebook_url } };
     }
     if (method === "GET" && seg.length === 2) {
       const denied = requirePerm(req, "participants:read");
@@ -413,9 +452,7 @@ export async function handle(req: MockRequest): Promise<MockResponse> {
       return {
         status: 200,
         body: {
-          id: p.id, participant_code: p.participant_code, full_name: p.full_name,
-          ...maskParticipant(p, req), organization: p.organization, program_ids: programIds,
-          created_at: p.created_at,
+          ...presentParticipant(p, req),
           attendance: programIds.map((pid) => {
             const program = db.programs.find((x) => x.id === pid)!;
             return { participant_id: p.id, program_id: pid, program_name: program.name, threshold_percent: program.threshold_percent, ...summarize(pid, p.id) };
@@ -426,22 +463,14 @@ export async function handle(req: MockRequest): Promise<MockResponse> {
     if (method === "POST" && seg.length === 1) {
       const denied = requirePerm(req, "participants:create");
       if (denied) return denied;
-      const p = {
-        id: nextId("p"),
-        participant_code: String(req.body?.participant_code ?? `P-${nextId("x")}`),
-        full_name: String(req.body?.full_name ?? ""),
-        email: String(req.body?.email ?? ""),
-        phone: String(req.body?.phone ?? ""),
-        organization: (req.body?.organization as string) ?? null,
-        created_at: new Date().toISOString(),
-      };
+      const p = manualParticipant(req.body);
       db.participants.push(p);
       if (req.body?.program_id) {
         db.enrollments.push({ program_id: String(req.body.program_id), participant_id: p.id });
         recalcProgramCounters(String(req.body.program_id));
       }
       audit(req.actor, "participants.create", "participant", p.id, p.participant_code);
-      return { status: 201, body: p };
+      return { status: 201, body: presentParticipant(p, req) };
     }
     if (method === "PUT" && seg.length === 2) {
       const denied = requirePerm(req, "participants:update");
@@ -456,36 +485,6 @@ export async function handle(req: MockRequest): Promise<MockResponse> {
       });
       audit(req.actor, "participants.update", "participant", p.id, p.participant_code);
       return { status: 200, body: p };
-    }
-    if (method === "POST" && seg[2] === "import") {
-      const denied = requirePerm(req, "participants:import");
-      if (denied) return denied;
-      const rows = (req.body?.rows as Array<Record<string, string>>) ?? [];
-      const programId = String(req.body?.program_id ?? "");
-      const jobId = nextId("job");
-      const errors: Array<{ row: number; message: string }> = [];
-      let processed = 0;
-      rows.forEach((row, i) => {
-        if (!row.full_name || !row.email) {
-          errors.push({ row: i + 1, message: "Missing full_name or email" });
-          return;
-        }
-        const p = {
-          id: nextId("p"), participant_code: row.participant_code || `P-${nextId("n")}`,
-          full_name: row.full_name, email: row.email, phone: row.phone ?? "",
-          organization: row.organization ?? null, created_at: new Date().toISOString(),
-        };
-        db.participants.push(p);
-        if (programId) db.enrollments.push({ program_id: programId, participant_id: p.id });
-        processed++;
-      });
-      if (programId) recalcProgramCounters(programId);
-      db.jobs.set(jobId, { total: rows.length, processed, status: "completed", errors });
-      audit(req.actor, "participants.import", "program", programId, `${processed} imported, ${errors.length} errors`);
-      return { status: 202, body: { job_id: jobId } };
-    }
-    if (method === "GET" && seg[0] === "participants" && seg[2] === "job") {
-      return { status: 200, body: db.jobs.get(seg[3]) ?? { status: "failed", total: 0, processed: 0, errors: [{ row: 0, message: "Unknown job" }] } };
     }
   }
 
